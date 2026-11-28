@@ -3,9 +3,12 @@ import asyncio
 import hashlib
 import logging
 import re
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from html import unescape
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import aiohttp
 import feedparser
@@ -15,6 +18,7 @@ from config import settings
 log = logging.getLogger(__name__)
 
 VK_API = "https://api.vk.com/method/"
+MAX_AGE_HOURS = 48
 
 VK_COMMUNITIES = [
     "igm",
@@ -50,6 +54,53 @@ class ImageParser(HTMLParser):
 def clean_html(value):
     value = re.sub(r"<[^>]+>", " ", value or "")
     return re.sub(r"\s+", " ", unescape(value)).strip()
+
+
+def normalize_url(url):
+    try:
+        parts = urlsplit(url.strip())
+        return urlunsplit((
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            "",
+            ""
+        ))
+    except Exception:
+        return url.strip()
+
+
+def is_recent(value):
+    if value is None or value == "":
+        return False
+
+    try:
+        if isinstance(value, (int, float)):
+            timestamp = float(value)
+        else:
+            raw = str(value).strip()
+
+            if raw.isdigit():
+                timestamp = float(raw)
+            else:
+                try:
+                    date = parsedate_to_datetime(raw)
+                except Exception:
+                    date = datetime.fromisoformat(
+                        raw.replace("Z", "+00:00")
+                    )
+
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+
+                timestamp = date.timestamp()
+
+        age = time.time() - timestamp
+
+        return 0 <= age <= MAX_AGE_HOURS * 3600
+
+    except Exception:
+        return False
 
 
 def classify(title, summary, url):
@@ -171,7 +222,9 @@ async def fetch_feed(url):
 
 
 async def vk_request(session, method, params):
-    token = __import__("os").getenv("VK_USER_TOKEN", "").strip()
+    token = __import__("os").getenv(
+        "VK_USER_TOKEN", ""
+    ).strip()
 
     if not token:
         log.warning("VK_USER_TOKEN не настроен")
@@ -257,7 +310,7 @@ async def fetch_vk_community(session, screen_name):
         "wall.get",
         {
             "owner_id": -group_id,
-            "count": 15,
+            "count": 30,
             "filter": "owner"
         }
     )
@@ -268,17 +321,21 @@ async def fetch_vk_community(session, screen_name):
         if post.get("is_pinned"):
             continue
 
-        text = clean_html(post.get("text", ""))
+        published = post.get("date", 0)
 
-        image = vk_photo_url(post)
-
-        if not text and not image:
+        if not is_recent(published):
             continue
 
         post_id = post.get("id")
         owner_id = post.get("owner_id")
 
         if not post_id or not owner_id:
+            continue
+
+        text = clean_html(post.get("text", ""))
+        image = vk_photo_url(post)
+
+        if not text and not image:
             continue
 
         url = f"https://vk.com/wall{owner_id}_{post_id}"
@@ -290,12 +347,12 @@ async def fetch_vk_community(session, screen_name):
             "url": url,
             "category": classify(text, "", url),
             "image": image,
-            "published": str(post.get("date", "")),
+            "published": str(published),
             "source": screen_name
         })
 
     log.info(
-        "VK %s: получено публикаций %s",
+        "VK %s: свежих публикаций %s",
         screen_name,
         len(posts)
     )
@@ -308,7 +365,6 @@ async def collect():
 
     async with aiohttp.ClientSession() as session:
 
-        # Русскоязычные RSS-новости
         results = await asyncio.gather(
             *(fetch_feed(url) for url in settings.feeds),
             return_exceptions=True
@@ -319,7 +375,7 @@ async def collect():
                 log.warning("Ошибка RSS: %s", result)
                 continue
 
-            for entry in getattr(result, "entries", [])[:20]:
+            for entry in getattr(result, "entries", [])[:30]:
                 title = clean_html(entry.get("title", ""))
                 link = entry.get("link", "")
 
@@ -329,23 +385,39 @@ async def collect():
                 if not link.startswith(("http://", "https://")):
                     continue
 
+                published = (
+                    entry.get("published_parsed")
+                    or entry.get("updated_parsed")
+                )
+
+                if published:
+                    published = time.mktime(published)
+                else:
+                    published = (
+                        entry.get("published")
+                        or entry.get("updated")
+                        or ""
+                    )
+
+                if not is_recent(published):
+                    continue
+
                 summary = clean_html(
                     entry.get("summary", "")
                     or entry.get("description", "")
                 )
 
                 items.append({
-                    "guid": make_guid(link),
+                    "guid": make_guid(normalize_url(link)),
                     "title": title,
                     "summary": summary[:450],
                     "url": link,
                     "category": classify(title, summary, link),
                     "image": find_image(entry, link),
-                    "published": entry.get("published", ""),
+                    "published": str(published),
                     "source": "RSS"
                 })
 
-        # Публикации игровых VK-сообществ
         vk_results = await asyncio.gather(
             *(
                 fetch_vk_community(session, name)
@@ -361,15 +433,15 @@ async def collect():
 
             items.extend(result)
 
-        # Убираем одинаковые ссылки
         unique = {}
 
         for item in items:
-            unique[item["url"]] = item
+            key = normalize_url(item["url"])
+            if key not in unique:
+                unique[key] = item
 
         items = list(unique.values())
 
-        # Ищем фотографии на страницах новостей
         tasks = []
 
         for item in items[:15]:
@@ -392,5 +464,7 @@ async def collect():
                 item.get("source", ""),
                 "ДА" if image else "НЕТ"
             )
+
+    log.info("После фильтра 48 часов осталось материалов: %s", len(items))
 
     return items
