@@ -41,10 +41,10 @@ async def upload_photo(session, image_url):
             return None
 
         params = {
-            "group_id": settings.vk_group_id,
-            "access_token": settings.vk_token,
-            "v": settings.vk_api_version,
-        }
+    "group_id": settings.vk_group_id,
+    "access_token": os.getenv("VK_USER_TOKEN", ""),
+    "v": settings.vk_api_version,
+}
 
         async with session.post(
             API + "photos.getWallUploadServer",
