@@ -1,5 +1,9 @@
+
 import asyncio
 import logging
+import random
+import re
+from collections import Counter
 
 from config import settings
 from database import reserve_post, save_post, stats, is_paused
@@ -9,6 +13,92 @@ from telegram import publish_telegram
 from vk import publish_vk
 
 log = logging.getLogger(__name__)
+
+# Целевое соотношение: 70% мемов, 30% новостей
+MEME_RATIO = 0.70
+
+
+def normalize_title(title):
+    title = (title or "").lower()
+    title = re.sub(r"https?://\S+", "", title)
+    title = re.sub(r"[^a-zа-яё0-9 ]", " ", title)
+    return " ".join(title.split())
+
+
+def is_similar(item, selected):
+    title = normalize_title(item.get("title", ""))
+
+    if not title:
+        return False
+
+    words = set(title.split())
+
+    if len(words) < 3:
+        return False
+
+    for other in selected:
+        other_title = normalize_title(other.get("title", ""))
+        other_words = set(other_title.split())
+
+        if not other_words:
+            continue
+
+        common = len(words & other_words)
+        similarity = common / max(
+            1, min(len(words), len(other_words))
+        )
+
+        if similarity >= 0.75:
+            return True
+
+    return False
+
+
+def choose_items(items, count):
+    # Не берём старые или без даты материалы,
+    # если дата доступна в формате Unix timestamp
+    memes = [
+        item for item in items
+        if item.get("category") == "meme"
+    ]
+
+    news = [
+        item for item in items
+        if item.get("category") != "meme"
+    ]
+
+    random.shuffle(memes)
+    random.shuffle(news)
+
+    selected = []
+    meme_target = round(count * MEME_RATIO)
+
+    # Сначала набираем мемы
+    for item in memes:
+        if len(selected) >= meme_target:
+            break
+
+        if not is_similar(item, selected):
+            selected.append(item)
+
+    # Затем новости
+    for item in news:
+        if len(selected) >= count:
+            break
+
+        if not is_similar(item, selected):
+            selected.append(item)
+
+    # Если мемов не хватило, добираем новостями
+    if len(selected) < count:
+        for item in items:
+            if len(selected) >= count:
+                break
+
+            if item not in selected and not is_similar(item, selected):
+                selected.append(item)
+
+    return selected
 
 
 async def publish_cycle(bot, force=False):
@@ -23,9 +113,16 @@ async def publish_cycle(bot, force=False):
         return 0
 
     items = await collect()
+
+    # Отбираем материалы с защитой от похожих заголовков
+    candidates = choose_items(
+        items,
+        max(settings.max_per_cycle * 5, 10)
+    )
+
     count = 0
 
-    for item in items:
+    for item in candidates:
         if count >= settings.max_per_cycle:
             break
 
@@ -34,7 +131,7 @@ async def publish_cycle(bot, force=False):
         url = item.get("url", "")
         category = item.get("category", "news")
 
-        if not guid:
+        if not guid or not url:
             continue
 
         reserved = await reserve_post(
@@ -60,9 +157,9 @@ async def publish_cycle(bot, force=False):
 
             try:
                 vk_ok = await publish_vk(
-    text + "\n\n" + url,
-    item.get("image", "")
-)
+                    text + "\n\n" + url,
+                    item.get("image", "")
+                )
             except Exception:
                 log.exception("Ошибка VK")
 
@@ -75,7 +172,11 @@ async def publish_cycle(bot, force=False):
 
             if tg_ok or vk_ok:
                 count += 1
-                log.info("Опубликовано: %s", title)
+                log.info(
+                    "Опубликовано: %s | Категория: %s",
+                    title,
+                    category
+                )
             else:
                 log.warning("Не удалось опубликовать: %s", title)
 
