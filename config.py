@@ -1,14 +1,11 @@
 import os
 from dataclasses import dataclass
 
+
 DEFAULT_FEEDS = [
-    "https://www.pcgamer.com/rss/",
-    "https://www.gamespot.com/feeds/news/",
-    "https://www.ign.com/articles.rss",
-    "https://store.steampowered.com/feeds/news.xml",
-    "https://www.reddit.com/r/gaming/.rss",
-    "https://www.reddit.com/r/gamingmemes/.rss",
-    "https://www.reddit.com/r/GameDeals/.rss",
+    "https://rss.stopgame.ru/rss_news.xml",
+    "https://dtf.ru/rss/all",
+    "http://www.playground.ru/rss/news.xml",
 ]
 
 def env_bool(name, default=False):
