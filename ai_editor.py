@@ -2,6 +2,7 @@
 import asyncio
 import html
 import logging
+import re
 
 import aiohttp
 
@@ -12,31 +13,40 @@ logger = logging.getLogger(__name__)
 TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 
 
-async def translate_to_russian(text: str) -> str:
-    """Бесплатный перевод текста на русский язык."""
+def needs_translation(text):
+    if not text:
+        return False
+
+    # Если в тексте есть русские буквы — не переводим
+    if re.search(r"[А-Яа-яЁё]", text):
+        return False
+
+    # Переводим только тексты с латинскими буквами
+    return bool(re.search(r"[A-Za-z]", text))
+
+
+async def translate_to_russian(text, session):
     text = (text or "").strip()
 
-    if not text:
-        return ""
+    if not text or not needs_translation(text):
+        return text
 
     try:
-        timeout = aiohttp.ClientTimeout(total=15)
+        params = {
+            "client": "gtx",
+            "sl": "auto",
+            "tl": "ru",
+            "dt": "t",
+            "q": text[:3000],
+        }
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            params = {
-                "client": "gtx",
-                "sl": "auto",
-                "tl": "ru",
-                "dt": "t",
-                "q": text[:3000],
-            }
-
-            async with session.get(
-                TRANSLATE_URL,
-                params=params,
-            ) as response:
-                response.raise_for_status()
-                data = await response.json(content_type=None)
+        async with session.get(
+            TRANSLATE_URL,
+            params=params,
+            timeout=aiohttp.ClientTimeout(total=20)
+        ) as response:
+            response.raise_for_status()
+            data = await response.json(content_type=None)
 
         translated = "".join(
             part[0]
@@ -55,9 +65,25 @@ async def format_post(item):
     title_original = item.get("title", "").strip()
     summary_original = item.get("summary", "").strip()
 
-    title, summary = await asyncio.gather(
-        translate_to_russian(title_original),
-        translate_to_russian(summary_original),
+    combined = title_original
+
+    if summary_original:
+        combined += "\n\n" + summary_original
+
+    async with aiohttp.ClientSession() as session:
+        translated = await translate_to_russian(
+            combined,
+            session
+        )
+
+    parts = translated.split("\n\n", 1)
+
+    title = parts[0].strip()
+
+    summary = (
+        parts[1].strip()
+        if len(parts) > 1
+        else ""
     )
 
     title = html.escape(title)
