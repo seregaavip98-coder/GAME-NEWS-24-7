@@ -1,9 +1,8 @@
-
 import asyncio
 import logging
 
 from config import settings
-from database import seen, save_post, stats, is_paused
+from database import reserve_post, save_post, stats, is_paused
 from news_parser import collect
 from ai_editor import format_post
 from telegram import publish_telegram
@@ -31,60 +30,60 @@ async def publish_cycle(bot, force=False):
             break
 
         guid = item.get("guid")
+        title = item.get("title", "")
+        url = item.get("url", "")
+        category = item.get("category", "news")
 
         if not guid:
-            log.warning("Пропущена новость без GUID")
             continue
 
-        if await seen(guid):
-            log.info("Повтор новости пропущен: %s", item.get("title"))
-            continue
+        reserved = await reserve_post(
+            guid, title, url, category
+        )
 
-        text = await format_post(item)
+        if not reserved:
+            log.info("Повтор пропущен: %s", title)
+            continue
 
         tg_ok = False
         vk_ok = False
 
         try:
-            tg_ok = await publish_telegram(
-                bot,
-                text,
-                item.get("image", "")
+            text = await format_post(item)
+
+            try:
+                tg_ok = await publish_telegram(
+                    bot, text, item.get("image", "")
+                )
+            except Exception:
+                log.exception("Ошибка Telegram")
+
+            try:
+                vk_ok = await publish_vk(
+                    text + "\n\n" + url
+                )
+            except Exception:
+                log.exception("Ошибка VK")
+
+            status = "published" if tg_ok or vk_ok else "failed"
+
+            await save_post(
+                guid, title, url, category,
+                tg_ok, vk_ok, status
             )
+
+            if tg_ok or vk_ok:
+                count += 1
+                log.info("Опубликовано: %s", title)
+            else:
+                log.warning("Не удалось опубликовать: %s", title)
+
         except Exception:
-            log.exception("Ошибка публикации в Telegram")
+            log.exception("Ошибка обработки новости: %s", title)
 
-        try:
-            vk_ok = await publish_vk(
-                text + "\n\n" + item.get("url", "")
-            )
-        except Exception:
-            log.exception("Ошибка публикации ВКонтакте")
-
-        status = "published" if tg_ok or vk_ok else "failed"
-
-        await save_post(
-            guid,
-            item["title"],
-            item["url"],
-            item["category"],
-            tg_ok,
-            vk_ok,
-            status
-        )
-
-        if tg_ok or vk_ok:
-            count += 1
-            log.info(
-                "Опубликовано: %s (TG=%s VK=%s)",
-                item["title"],
-                tg_ok,
-                vk_ok
-            )
-        else:
-            log.warning(
-                "Не удалось опубликовать: %s",
-                item["title"]
+            await save_post(
+                guid, title, url, category,
+                False, False, "failed"
             )
 
     return count
