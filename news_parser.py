@@ -4,6 +4,7 @@ import hashlib
 import logging
 import re
 from html.parser import HTMLParser
+from html import unescape
 from urllib.parse import urljoin
 
 import aiohttp
@@ -12,6 +13,14 @@ import feedparser
 from config import settings
 
 log = logging.getLogger(__name__)
+
+VK_API = "https://api.vk.com/method/"
+
+VK_COMMUNITIES = [
+    "igm",
+    "igromania",
+    "steamvk",
+]
 
 
 class ImageParser(HTMLParser):
@@ -40,29 +49,45 @@ class ImageParser(HTMLParser):
 
 def clean_html(value):
     value = re.sub(r"<[^>]+>", " ", value or "")
-    return re.sub(r"\s+", " ", value).strip()
+    return re.sub(r"\s+", " ", unescape(value)).strip()
 
 
 def classify(title, summary, url):
     s = f"{title} {summary} {url}".lower()
 
-    if any(x in s for x in ("meme", "memes", "gamingmemes", "shitpost")):
+    meme_words = (
+        "мем", "мемы", "прикол", "приколы",
+        "юмор", "смешно", "ржака", "угар",
+        "gamingmemes", "shitpost"
+    )
+
+    if any(x in s for x in meme_words):
         return "meme"
-    if any(x in s for x in ("deal", "free game", "giveaway", "бесплат")):
+
+    if any(x in s for x in (
+        "deal", "free game", "giveaway",
+        "бесплат", "раздача", "скидка"
+    )):
         return "deals"
-    if any(x in s for x in ("esports", "esport", "tournament", "киберспорт")):
+
+    if any(x in s for x in (
+        "esports", "esport", "tournament",
+        "киберспорт", "турнир"
+    )):
         return "esports"
 
     return "news"
 
 
-def make_guid(entry):
-    raw = entry.get("id") or entry.get("link") or entry.get("title", "")
-    return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()
+def make_guid(value):
+    return hashlib.sha256(
+        str(value).encode("utf-8", "ignore")
+    ).hexdigest()
 
 
 def find_image(entry, article_url):
     media = entry.get("media_content") or []
+
     if isinstance(media, dict):
         media = [media]
 
@@ -72,6 +97,7 @@ def find_image(entry, article_url):
             return urljoin(article_url, url)
 
     thumbnails = entry.get("media_thumbnail") or []
+
     if isinstance(thumbnails, dict):
         thumbnails = [thumbnails]
 
@@ -83,10 +109,6 @@ def find_image(entry, article_url):
     for enc in entry.get("enclosures", []):
         if enc.get("type", "").startswith("image/"):
             return urljoin(article_url, enc.get("href", ""))
-
-    for link in entry.get("links", []):
-        if link.get("type", "").startswith("image/"):
-            return urljoin(article_url, link.get("href", ""))
 
     blocks = entry.get("content", [])
     raw = " ".join(
@@ -119,8 +141,9 @@ async def find_page_image(session, url):
             if response.status != 200:
                 return ""
 
-            content_type = response.headers.get("Content-Type", "")
-            if "html" not in content_type:
+            if "html" not in response.headers.get(
+                "Content-Type", ""
+            ):
                 return ""
 
             html_text = await response.text(errors="ignore")
@@ -132,7 +155,7 @@ async def find_page_image(session, url):
             return urljoin(url, parser.image)
 
     except Exception as error:
-        log.warning("Не удалось найти фото страницы: %s", error)
+        log.warning("Ошибка поиска фото страницы: %s", error)
 
     return ""
 
@@ -147,69 +170,227 @@ async def fetch_feed(url):
     )
 
 
+async def vk_request(session, method, params):
+    token = __import__("os").getenv("VK_USER_TOKEN", "").strip()
+
+    if not token:
+        log.warning("VK_USER_TOKEN не настроен")
+        return {}
+
+    data = dict(params)
+    data["access_token"] = token
+    data["v"] = settings.vk_api_version
+
+    try:
+        async with session.get(
+            VK_API + method,
+            params=data,
+            timeout=aiohttp.ClientTimeout(total=20)
+        ) as response:
+            result = await response.json()
+
+        if "error" in result:
+            error = result["error"]
+            log.warning(
+                "VK %s: %s",
+                method,
+                error.get("error_msg", "ошибка API")
+            )
+            return {}
+
+        return result.get("response", {})
+
+    except Exception:
+        log.exception("Ошибка запроса VK")
+        return {}
+
+
+async def resolve_vk_group(session, screen_name):
+    result = await vk_request(
+        session,
+        "utils.resolveScreenName",
+        {"screen_name": screen_name}
+    )
+
+    if result.get("type") == "group":
+        return int(result["object_id"])
+
+    return None
+
+
+def vk_photo_url(post):
+    best = ""
+    best_size = 0
+
+    for attachment in post.get("attachments", []):
+        if attachment.get("type") != "photo":
+            continue
+
+        photo = attachment.get("photo", {})
+
+        for size in photo.get("sizes", []):
+            url = size.get("url", "")
+            area = (
+                int(size.get("width", 0))
+                * int(size.get("height", 0))
+            )
+
+            if url and area > best_size:
+                best = url
+                best_size = area
+
+    return best
+
+
+async def fetch_vk_community(session, screen_name):
+    group_id = await resolve_vk_group(session, screen_name)
+
+    if not group_id:
+        log.warning(
+            "VK сообщество не найдено: %s",
+            screen_name
+        )
+        return []
+
+    result = await vk_request(
+        session,
+        "wall.get",
+        {
+            "owner_id": -group_id,
+            "count": 15,
+            "filter": "owner"
+        }
+    )
+
+    posts = []
+
+    for post in result.get("items", []):
+        if post.get("is_pinned"):
+            continue
+
+        text = clean_html(post.get("text", ""))
+
+        image = vk_photo_url(post)
+
+        if not text and not image:
+            continue
+
+        post_id = post.get("id")
+        owner_id = post.get("owner_id")
+
+        if not post_id or not owner_id:
+            continue
+
+        url = f"https://vk.com/wall{owner_id}_{post_id}"
+
+        posts.append({
+            "guid": make_guid(url),
+            "title": text[:180] or "Игровая публикация",
+            "summary": text[:450],
+            "url": url,
+            "category": classify(text, "", url),
+            "image": image,
+            "published": str(post.get("date", "")),
+            "source": screen_name
+        })
+
+    log.info(
+        "VK %s: получено публикаций %s",
+        screen_name,
+        len(posts)
+    )
+
+    return posts
+
+
 async def collect():
     items = []
 
-    results = await asyncio.gather(
-        *(fetch_feed(url) for url in settings.feeds),
-        return_exceptions=True
-    )
-
-    for result in results:
-        if isinstance(result, Exception):
-            log.warning("Ошибка RSS: %s", result)
-            continue
-
-        for entry in getattr(result, "entries", [])[:20]:
-            title = clean_html(entry.get("title", ""))
-            link = entry.get("link", "")
-
-            if not title or not link:
-                continue
-
-            if not link.startswith(("http://", "https://")):
-                continue
-
-            summary = clean_html(
-                entry.get("summary", "")
-                or entry.get("description", "")
-            )
-
-            items.append({
-                "guid": make_guid(entry),
-                "title": title,
-                "summary": summary[:450],
-                "url": link,
-                "category": classify(title, summary, link),
-                "image": find_image(entry, link),
-                "published": entry.get("published", "")
-            })
-
-    unique = {}
-    for item in items:
-        unique[item["guid"]] = item
-
-    items = list(unique.values())
-
-    # Ищем изображения непосредственно на страницах новостей
     async with aiohttp.ClientSession() as session:
+
+        # Русскоязычные RSS-новости
+        results = await asyncio.gather(
+            *(fetch_feed(url) for url in settings.feeds),
+            return_exceptions=True
+        )
+
+        for result in results:
+            if isinstance(result, Exception):
+                log.warning("Ошибка RSS: %s", result)
+                continue
+
+            for entry in getattr(result, "entries", [])[:20]:
+                title = clean_html(entry.get("title", ""))
+                link = entry.get("link", "")
+
+                if not title or not link:
+                    continue
+
+                if not link.startswith(("http://", "https://")):
+                    continue
+
+                summary = clean_html(
+                    entry.get("summary", "")
+                    or entry.get("description", "")
+                )
+
+                items.append({
+                    "guid": make_guid(link),
+                    "title": title,
+                    "summary": summary[:450],
+                    "url": link,
+                    "category": classify(title, summary, link),
+                    "image": find_image(entry, link),
+                    "published": entry.get("published", ""),
+                    "source": "RSS"
+                })
+
+        # Публикации игровых VK-сообществ
+        vk_results = await asyncio.gather(
+            *(
+                fetch_vk_community(session, name)
+                for name in VK_COMMUNITIES
+            ),
+            return_exceptions=True
+        )
+
+        for result in vk_results:
+            if isinstance(result, Exception):
+                log.warning("Ошибка VK-источника: %s", result)
+                continue
+
+            items.extend(result)
+
+        # Убираем одинаковые ссылки
+        unique = {}
+
+        for item in items:
+            unique[item["url"]] = item
+
+        items = list(unique.values())
+
+        # Ищем фотографии на страницах новостей
         tasks = []
 
-        for item in items[:8]:
+        for item in items[:15]:
             if not item["image"]:
                 tasks.append(
                     find_page_image(session, item["url"])
                 )
             else:
-                tasks.append(asyncio.sleep(0, result=item["image"]))
+                tasks.append(
+                    asyncio.sleep(0, result=item["image"])
+                )
 
         images = await asyncio.gather(*tasks)
 
-    for item, image in zip(items[:8], images):
-        item["image"] = image
-        log.info(
-            "Фото найдено: %s",
-            "ДА" if image else "НЕТ"
-        )
+        for item, image in zip(items[:15], images):
+            item["image"] = image
+
+            log.info(
+                "Источник: %s | Фото: %s",
+                item.get("source", ""),
+                "ДА" if image else "НЕТ"
+            )
 
     return items
