@@ -39,8 +39,6 @@ async def upload_photo(session, image_url):
         if not image_data or len(image_data) > 15 * 1024 * 1024:
             log.warning("Изображение пустое или слишком большое")
             return None
-        log.info("VK_USER_TOKEN загружен: %s", bool(os.getenv("VK_USER_TOKEN")))
-        log.info("VK_USER_TOKEN начинается с: %s", os.getenv("VK_USER_TOKEN", "")[:5])
         params = {
     "group_id": settings.vk_group_id,
     "access_token": os.getenv("VK_USER_TOKEN", ""),
