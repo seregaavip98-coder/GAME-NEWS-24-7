@@ -78,13 +78,13 @@ async def upload_photo(session, image_url):
             return None
 
         save_params = {
-            "group_id": settings.vk_group_id,
-            "photo": uploaded["photo"],
-            "server": uploaded["server"],
-            "hash": uploaded["hash"],
-            "access_token": settings.vk_token,
-            "v": settings.vk_api_version,
-        }
+    "group_id": settings.vk_group_id,
+    "photo": uploaded["photo"],
+    "server": uploaded["server"],
+    "hash": uploaded["hash"],
+    "access_token": os.getenv("VK_USER_TOKEN", ""),
+    "v": settings.vk_api_version,
+}
 
         async with session.post(
             API + "photos.saveWallPhoto",
