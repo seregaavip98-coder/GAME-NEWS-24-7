@@ -60,8 +60,9 @@ async def publish_cycle(bot, force=False):
 
             try:
                 vk_ok = await publish_vk(
-                    text + "\n\n" + url
-                )
+    text + "\n\n" + url,
+    item.get("image", "")
+)
             except Exception:
                 log.exception("Ошибка VK")
 
