@@ -20,10 +20,17 @@ log = logging.getLogger(__name__)
 VK_API = "https://api.vk.com/method/"
 MAX_AGE_HOURS = 48
 
+# Источники игровых новостей
 VK_COMMUNITIES = [
     "igm",
     "igromania",
     "steamvk",
+    "muxakepvideo",
+]
+
+# Отдельные источники игровых мемов
+VK_MEME_COMMUNITIES = [
+    "maneqen",
 ]
 
 
@@ -59,6 +66,7 @@ def clean_html(value):
 def normalize_url(url):
     try:
         parts = urlsplit(url.strip())
+
         return urlunsplit((
             parts.scheme.lower(),
             parts.netloc.lower(),
@@ -67,7 +75,7 @@ def normalize_url(url):
             ""
         ))
     except Exception:
-        return url.strip()
+        return (url or "").strip()
 
 
 def is_recent(value):
@@ -77,6 +85,7 @@ def is_recent(value):
     try:
         if isinstance(value, (int, float)):
             timestamp = float(value)
+
         else:
             raw = str(value).strip()
 
@@ -144,6 +153,7 @@ def find_image(entry, article_url):
 
     for item in media:
         url = item.get("url") or item.get("href")
+
         if url:
             return urljoin(article_url, url)
 
@@ -154,6 +164,7 @@ def find_image(entry, article_url):
 
     for item in thumbnails:
         url = item.get("url")
+
         if url:
             return urljoin(article_url, url)
 
@@ -162,6 +173,7 @@ def find_image(entry, article_url):
             return urljoin(article_url, enc.get("href", ""))
 
     blocks = entry.get("content", [])
+
     raw = " ".join(
         block.get("value", "") for block in blocks
     )
@@ -189,6 +201,7 @@ async def find_page_image(session, url):
             headers={"User-Agent": "Mozilla/5.0"},
             allow_redirects=True
         ) as response:
+
             if response.status != 200:
                 return ""
 
@@ -206,7 +219,10 @@ async def find_page_image(session, url):
             return urljoin(url, parser.image)
 
     except Exception as error:
-        log.warning("Ошибка поиска фото страницы: %s", error)
+        log.warning(
+            "Ошибка поиска фото страницы: %s",
+            error
+        )
 
     return ""
 
@@ -240,15 +256,18 @@ async def vk_request(session, method, params):
             params=data,
             timeout=aiohttp.ClientTimeout(total=20)
         ) as response:
+
             result = await response.json()
 
         if "error" in result:
             error = result["error"]
+
             log.warning(
                 "VK %s: %s",
                 method,
                 error.get("error_msg", "ошибка API")
             )
+
             return {}
 
         return result.get("response", {})
@@ -268,6 +287,11 @@ async def resolve_vk_group(session, screen_name):
     if result.get("type") == "group":
         return int(result["object_id"])
 
+    log.warning(
+        "VK сообщество не найдено: %s",
+        screen_name
+    )
+
     return None
 
 
@@ -283,6 +307,7 @@ def vk_photo_url(post):
 
         for size in photo.get("sizes", []):
             url = size.get("url", "")
+
             area = (
                 int(size.get("width", 0))
                 * int(size.get("height", 0))
@@ -296,13 +321,12 @@ def vk_photo_url(post):
 
 
 async def fetch_vk_community(session, screen_name):
-    group_id = await resolve_vk_group(session, screen_name)
+    group_id = await resolve_vk_group(
+        session,
+        screen_name
+    )
 
     if not group_id:
-        log.warning(
-            "VK сообщество не найдено: %s",
-            screen_name
-        )
         return []
 
     result = await vk_request(
@@ -318,6 +342,7 @@ async def fetch_vk_community(session, screen_name):
     posts = []
 
     for post in result.get("items", []):
+
         if post.get("is_pinned"):
             continue
 
@@ -335,17 +360,34 @@ async def fetch_vk_community(session, screen_name):
         text = clean_html(post.get("text", ""))
         image = vk_photo_url(post)
 
+        is_meme_source = (
+            screen_name in VK_MEME_COMMUNITIES
+        )
+
+        # В мемный раздел берём только публикации с фото
+        if is_meme_source and not image:
+            continue
+
         if not text and not image:
             continue
 
-        url = f"https://vk.com/wall{owner_id}_{post_id}"
+        url = (
+            f"https://vk.com/wall"
+            f"{owner_id}_{post_id}"
+        )
+
+        category = (
+            "meme"
+            if is_meme_source
+            else classify(text, "", url)
+        )
 
         posts.append({
             "guid": make_guid(url),
             "title": text[:180] or "Игровая публикация",
             "summary": text[:450],
             "url": url,
-            "category": classify(text, "", url),
+            "category": category,
             "image": image,
             "published": str(published),
             "source": screen_name
@@ -365,24 +407,37 @@ async def collect():
 
     async with aiohttp.ClientSession() as session:
 
+        # Собираем RSS
         results = await asyncio.gather(
-            *(fetch_feed(url) for url in settings.feeds),
+            *(
+                fetch_feed(url)
+                for url in settings.feeds
+            ),
             return_exceptions=True
         )
 
         for result in results:
+
             if isinstance(result, Exception):
                 log.warning("Ошибка RSS: %s", result)
                 continue
 
-            for entry in getattr(result, "entries", [])[:30]:
-                title = clean_html(entry.get("title", ""))
+            for entry in getattr(
+                result, "entries", []
+            )[:30]:
+
+                title = clean_html(
+                    entry.get("title", "")
+                )
+
                 link = entry.get("link", "")
 
                 if not title or not link:
                     continue
 
-                if not link.startswith(("http://", "https://")):
+                if not link.startswith(
+                    ("http://", "https://")
+                ):
                     continue
 
                 published = (
@@ -408,50 +463,75 @@ async def collect():
                 )
 
                 items.append({
-                    "guid": make_guid(normalize_url(link)),
+                    "guid": make_guid(
+                        normalize_url(link)
+                    ),
                     "title": title,
                     "summary": summary[:450],
                     "url": link,
-                    "category": classify(title, summary, link),
+                    "category": classify(
+                        title,
+                        summary,
+                        link
+                    ),
                     "image": find_image(entry, link),
                     "published": str(published),
                     "source": "RSS"
                 })
 
+        # Собираем обычные игровые сообщества и мемные
+        all_communities = (
+            VK_COMMUNITIES + VK_MEME_COMMUNITIES
+        )
+
         vk_results = await asyncio.gather(
             *(
                 fetch_vk_community(session, name)
-                for name in VK_COMMUNITIES
+                for name in all_communities
             ),
             return_exceptions=True
         )
 
         for result in vk_results:
+
             if isinstance(result, Exception):
-                log.warning("Ошибка VK-источника: %s", result)
+                log.warning(
+                    "Ошибка VK-источника: %s",
+                    result
+                )
                 continue
 
             items.extend(result)
 
+        # Удаляем одинаковые ссылки
         unique = {}
 
         for item in items:
             key = normalize_url(item["url"])
+
             if key not in unique:
                 unique[key] = item
 
         items = list(unique.values())
 
+        # Ищем фотографии для RSS-новостей
         tasks = []
 
         for item in items[:15]:
+
             if not item["image"]:
                 tasks.append(
-                    find_page_image(session, item["url"])
+                    find_page_image(
+                        session,
+                        item["url"]
+                    )
                 )
             else:
                 tasks.append(
-                    asyncio.sleep(0, result=item["image"])
+                    asyncio.sleep(
+                        0,
+                        result=item["image"]
+                    )
                 )
 
         images = await asyncio.gather(*tasks)
@@ -460,11 +540,24 @@ async def collect():
             item["image"] = image
 
             log.info(
-                "Источник: %s | Фото: %s",
+                "Источник: %s | Категория: %s | Фото: %s",
                 item.get("source", ""),
+                item.get("category", ""),
                 "ДА" if image else "НЕТ"
             )
 
-    log.info("После фильтра 48 часов осталось материалов: %s", len(items))
+    memes = sum(
+        1 for item in items
+        if item.get("category") == "meme"
+    )
+
+    news = len(items) - memes
+
+    log.info(
+        "Сбор завершён: всего %s | мемы %s | новости %s",
+        len(items),
+        memes,
+        news
+    )
 
     return items
