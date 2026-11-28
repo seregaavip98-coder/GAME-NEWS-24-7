@@ -1,6 +1,32 @@
+
 import aiosqlite
+import re
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
+
 from config import settings
+
+
+def normalize_title(title):
+    title = (title or "").lower()
+    title = re.sub(r"https?://\S+", "", title)
+    title = re.sub(r"[^a-zа-яё0-9 ]", " ", title)
+    return " ".join(title.split())
+
+
+def normalize_url(url):
+    try:
+        parts = urlsplit((url or "").strip())
+
+        return urlunsplit((
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            "",
+            ""
+        ))
+    except Exception:
+        return (url or "").strip()
 
 
 async def init_db():
@@ -37,18 +63,42 @@ async def seen(guid):
 
 
 async def reserve_post(guid, title, url, category):
-    """Атомарно резервирует новость до публикации."""
+    """Защищает от повторов по GUID, ссылке и заголовку."""
+
+    normalized_url = normalize_url(url)
+    normalized_title = normalize_title(title)
+
     async with aiosqlite.connect(settings.db_path) as db:
         await db.execute("BEGIN IMMEDIATE")
 
+        # Проверяем GUID и ссылку
         cur = await db.execute(
-            "SELECT 1 FROM posts WHERE guid=?",
-            (guid,)
+            "SELECT 1 FROM posts WHERE guid=? OR source_url=?",
+            (guid, normalized_url)
         )
 
         if await cur.fetchone():
             await db.rollback()
             return False
+
+        # Для новостей проверяем одинаковые заголовки.
+        # Мемы не сравниваем по заголовкам:
+        # у разных картинок могут быть одинаковые подписи.
+        if category != "meme" and len(normalized_title) >= 15:
+            cur = await db.execute("""
+                SELECT title
+                FROM posts
+                WHERE category != 'meme'
+            """)
+
+            rows = await cur.fetchall()
+
+            for row in rows:
+                old_title = normalize_title(row[0])
+
+                if old_title == normalized_title:
+                    await db.rollback()
+                    return False
 
         await db.execute("""
             INSERT INTO posts (
@@ -59,7 +109,7 @@ async def reserve_post(guid, title, url, category):
         """, (
             guid,
             title,
-            url,
+            normalized_url,
             category,
             datetime.now(timezone.utc).isoformat()
         ))
@@ -86,7 +136,7 @@ async def save_post(
         """, (
             guid,
             title,
-            url,
+            normalize_url(url),
             category,
             datetime.now(timezone.utc).isoformat(),
             int(tg_ok),
